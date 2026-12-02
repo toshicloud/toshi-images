@@ -269,6 +269,28 @@ Invoke-TryStep 'winlogon-autologon' {
         -Name 'AutoLogonCount' -ErrorAction SilentlyContinue
 } | Out-Null
 
+# Keep runner's auto-logon valid past Windows' default password age.
+try {
+    Set-LocalUser -Name 'runner' -PasswordNeverExpires $true -AccountNeverExpires -UserMayChangePassword $false -ErrorAction Stop
+    $runnerUser = Get-LocalUser -Name 'runner' -ErrorAction Stop
+    if ($null -ne $runnerUser.PasswordExpires) {
+        throw "runner password still expires at $($runnerUser.PasswordExpires)"
+    }
+    if ($null -ne $runnerUser.AccountExpires) {
+        throw "runner account still expires at $($runnerUser.AccountExpires)"
+    }
+    if ($runnerUser.UserMayChangePassword) {
+        throw 'runner account still allows password changes'
+    }
+    & net.exe accounts /maxpwage:unlimited | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "net.exe accounts /maxpwage:unlimited failed (exit $LASTEXITCODE)"
+    }
+    Write-SerialLog 'TOSHI-IMAGE-BUILD: runner-no-expiry'
+} catch {
+    Stop-BuildFailed "runner-no-expiry: $($_.Exception.Message)"
+}
+
 Invoke-TryStep 'powercfg' {
     powercfg.exe /change monitor-timeout-ac 0
     powercfg.exe /change monitor-timeout-dc 0
