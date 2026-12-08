@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # toshi-display-ctl <start|stop|status> [transport]
+# toshi-display-ctl takeover <on|off> [actor]
 # Starts, stops and reports one headless Chromium whose DevTools protocol
 # endpoint serves the cdp_screencast transport. It only ever signals the
 # Chromium it started itself: the PID in its PID file, and only while that
@@ -17,9 +18,11 @@ CDP_PORT="${TOSHI_CDP_PORT:-9222}"
 WINDOW_SIZE="${TOSHI_DISPLAY_WINDOW_SIZE:-1280,720}"
 READY_TIMEOUT="${TOSHI_DISPLAY_READY_TIMEOUT:-15}"
 TRANSPORT_DEFAULT=cdp_screencast
+TAKEOVER_FILE="${TOSHI_TAKEOVER_FILE:-/tmp/toshi-takeover.json}"
 
 usage() {
   echo "usage: ${0##*/} <start|stop|status> [${TRANSPORT_DEFAULT}]" >&2
+  echo "       ${0##*/} takeover <on|off> [actor]" >&2
 }
 
 # pid_alive <pid>: a positive PID whose process exists and is not a zombie.
@@ -235,7 +238,90 @@ status_chromium() {
   else
     echo "chromium: stopped"
   fi
+  takeover_status
 }
+
+# The takeover marker tells the agent that a person is driving the display.
+# Writing or removing it never starts, stops or signals any display process.
+takeover_on() {
+  local raw_actor=${1:-} updated_at payload dir tmp_file
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "takeover: python3 is required" >&2
+    return 1
+  fi
+  updated_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  # The actor goes in on stdin, so its length is not bound by the argument
+  # limit. Python keeps only strictly valid UTF-8 whatever the locale, drops
+  # control characters, caps it at 128 characters and writes UTF-8 itself.
+  payload=$(printf '%s' "${raw_actor}" | python3 -I -c '
+import json, sys
+actor = sys.stdin.buffer.read().decode("utf-8", "ignore")
+actor = "".join(ch for ch in actor if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+if not actor.strip():
+    actor = "human"
+actor = actor[:128]
+payload = json.dumps({"active": True, "actor": actor, "updated_at": sys.argv[1]},
+                     ensure_ascii=False, separators=(",", ":"))
+sys.stdout.buffer.write(payload.encode("utf-8"))
+' "${updated_at}") || return 1
+  dir=$(dirname -- "${TAKEOVER_FILE}")
+  mkdir -p -- "${dir}" || return 1
+  tmp_file=$(mktemp -- "${dir}/.toshi-takeover.XXXXXX") || return 1
+  if ! {
+    printf '%s\n' "${payload}" > "${tmp_file}" &&
+      chmod 0644 -- "${tmp_file}" &&
+      mv -fT -- "${tmp_file}" "${TAKEOVER_FILE}"
+  }; then
+    rm -f -- "${tmp_file}"
+    return 1
+  fi
+}
+
+takeover_off() {
+  rm -f -- "${TAKEOVER_FILE}"
+}
+
+takeover_status() {
+  if [[ -e "${TAKEOVER_FILE}" ]]; then
+    echo "takeover: active"
+  else
+    echo "takeover: idle"
+  fi
+}
+
+# takeover_main <on|off> [actor]: the takeover subcommand.
+takeover_main() {
+  local sub=${1:-}
+  case "${sub}" in
+    on|off) ;;
+    "")
+      echo "takeover: missing subcommand (expected on or off)" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      echo "takeover: unknown subcommand: ${sub} (expected on or off)" >&2
+      usage
+      exit 2
+      ;;
+  esac
+  if (($# > 2)); then
+    echo "takeover ${sub}: too many arguments" >&2
+    usage
+    exit 2
+  fi
+  if [[ "${sub}" == "on" ]]; then
+    takeover_on "${2:-}"
+  else
+    takeover_off
+  fi
+}
+
+if [[ "${1:-}" == "takeover" ]]; then
+  shift
+  takeover_main "$@"
+  exit 0
+fi
 
 if (($# < 1 || $# > 2)); then
   usage
