@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+  </core>
+  <theme>
+    <cornerRadius>6</cornerRadius>
+    <font name="DejaVu Sans" size="10"/>
+  </theme>
+  <keyboard>
+    <default/>
+  </keyboard>
+  <mouse>
+    <default/>
+  </mouse>
+</labwc_config>

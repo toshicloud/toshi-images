@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="${TOSHI_DISPLAY_STATE_DIR:-/tmp/toshi-display-$(id -u)}"
+LABWC_PID_FILE="${STATE_DIR}/labwc.pid"
+LABWC_SOCK_FILE="${STATE_DIR}/wayland.sock"
+DBUS_ENV_FILE="${STATE_DIR}/dbus.env"
+SELKIES_PID_FILE="${STATE_DIR}/selkies.pid"
+SELKIES_PORT="${TOSHI_DISPLAY_PORT:-8080}"
+SELKIES_ENCODER="${TOSHI_DISPLAY_ENCODER:-h264enc}"
+SELKIES_FPS="${TOSHI_DISPLAY_FPS:-30}"
+
+pid_alive() {
+  local pid_file=$1
+  if [[ ! -f "${pid_file}" ]]; then
+    return 1
+  fi
+  local pid
+  pid=$(cat "${pid_file}" 2>/dev/null || true)
+  [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null
+}
+
+ensure_runtime_dir() {
+  mkdir -p "${STATE_DIR}"
+  chmod 0700 "${STATE_DIR}"
+  local uid
+  uid=$(id -u)
+  if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -w "${XDG_RUNTIME_DIR}" ]]; then
+    if [[ -d "/run/user/${uid}" && -w "/run/user/${uid}" ]]; then
+      XDG_RUNTIME_DIR="/run/user/${uid}"
+      export XDG_RUNTIME_DIR
+    else
+      XDG_RUNTIME_DIR="${STATE_DIR}/xdg"
+      export XDG_RUNTIME_DIR
+      mkdir -p "${XDG_RUNTIME_DIR}"
+      chmod 0700 "${XDG_RUNTIME_DIR}"
+    fi
+  fi
+}
+
+ensure_dbus() {
+  if [[ -f "${DBUS_ENV_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${DBUS_ENV_FILE}"
+  fi
+  if [[ -n "${DBUS_SESSION_BUS_PID:-}" ]] && kill -0 "${DBUS_SESSION_BUS_PID}" 2>/dev/null; then
+    return 0
+  fi
+  if command -v dbus-daemon >/dev/null 2>&1; then
+    local bus_sock="${XDG_RUNTIME_DIR}/bus"
+    rm -f "${bus_sock}"
+    local pid
+    pid=$(dbus-daemon --session --address="unix:path=${bus_sock}" --fork --print-pid)
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${bus_sock}"
+    export DBUS_SESSION_BUS_PID="${pid}"
+    {
+      printf 'export DBUS_SESSION_BUS_ADDRESS=%q\n' "${DBUS_SESSION_BUS_ADDRESS}"
+      printf 'export DBUS_SESSION_BUS_PID=%q\n' "${DBUS_SESSION_BUS_PID}"
+    } > "${DBUS_ENV_FILE}"
+  fi
+}
+
+find_wayland_socket() {
+  local sock
+  for sock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+    [[ -S "${sock}" ]] || continue
+    [[ "${sock}" == *.lock ]] && continue
+    basename "${sock}"
+    return 0
+  done
+  return 1
+}
+
+ensure_labwc() {
+  if pid_alive "${LABWC_PID_FILE}" && [[ -f "${LABWC_SOCK_FILE}" ]]; then
+    local existing
+    existing=$(cat "${LABWC_SOCK_FILE}")
+    if [[ -S "${XDG_RUNTIME_DIR}/${existing}" ]]; then
+      return 0
+    fi
+  fi
+
+  local before=""
+  before=$(ls -1 "${XDG_RUNTIME_DIR}" 2>/dev/null || true)
+
+  local startup_cmd=""
+  if [[ -x /etc/toshi/desktop-autostart ]]; then
+    startup_cmd="/etc/toshi/desktop-autostart"
+  fi
+
+  if [[ -n "${startup_cmd}" ]]; then
+    WLR_BACKENDS=headless \
+      WLR_RENDERER=pixman \
+      WLR_LIBINPUT_NO_DEVICES=1 \
+      XDG_CURRENT_DESKTOP=wlroots \
+      XDG_SESSION_TYPE=wayland \
+      nohup labwc -C /etc/toshi/labwc -s "${startup_cmd}" >"${STATE_DIR}/labwc.log" 2>&1 </dev/null &
+  else
+    WLR_BACKENDS=headless \
+      WLR_RENDERER=pixman \
+      WLR_LIBINPUT_NO_DEVICES=1 \
+      XDG_CURRENT_DESKTOP=wlroots \
+      XDG_SESSION_TYPE=wayland \
+      nohup labwc -C /etc/toshi/labwc >"${STATE_DIR}/labwc.log" 2>&1 </dev/null &
+  fi
+  echo $! > "${LABWC_PID_FILE}"
+
+  local i sock=""
+  for ((i = 0; i < 100; i++)); do
+    if ! pid_alive "${LABWC_PID_FILE}"; then
+      echo "labwc exited during startup" >&2
+      tail -n 20 "${STATE_DIR}/labwc.log" >&2 || true
+      return 1
+    fi
+    for candidate in "${XDG_RUNTIME_DIR}"/wayland-*; do
+      [[ -S "${candidate}" ]] || continue
+      [[ "${candidate}" == *.lock ]] && continue
+      local base
+      base=$(basename "${candidate}")
+      if ! grep -qxF "${base}" <<< "${before}"; then
+        sock="${base}"
+        break
+      fi
+    done
+    if [[ -z "${sock}" ]]; then
+      sock=$(find_wayland_socket || true)
+    fi
+    if [[ -n "${sock}" ]]; then
+      printf '%s\n' "${sock}" > "${LABWC_SOCK_FILE}"
+      if command -v wlr-randr >/dev/null 2>&1; then
+        WAYLAND_DISPLAY="${sock}" wlr-randr --output HEADLESS-1 --custom-mode 1280x720@30Hz >/dev/null 2>&1 || true
+      fi
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "timed out waiting for labwc wayland socket" >&2
+  return 1
+}
+
+wait_selkies_ready() {
+  local i code
+  for ((i = 0; i < 150; i++)); do
+    if ! pid_alive "${SELKIES_PID_FILE}"; then
+      echo "selkies exited during startup" >&2
+      tail -n 30 "${STATE_DIR}/selkies.log" >&2 || true
+      return 1
+    fi
+    code=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${SELKIES_PORT}/api/websockets" 2>/dev/null || echo "000")
+    case "${code}" in
+      204|400|426)
+        return 0
+        ;;
+    esac
+    sleep 0.1
+  done
+  echo "timed out waiting for selkies on 127.0.0.1:${SELKIES_PORT}" >&2
+  tail -n 30 "${STATE_DIR}/selkies.log" >&2 || true
+  return 1
+}
+
+start_selkies() {
+  ensure_runtime_dir
+  ensure_dbus
+  ensure_labwc
+
+  if pid_alive "${SELKIES_PID_FILE}"; then
+    if wait_selkies_ready; then
+      return 0
+    fi
+  fi
+
+  local wl_sock
+  wl_sock=$(cat "${LABWC_SOCK_FILE}")
+
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+    WAYLAND_DISPLAY="${wl_sock}" \
+    XDG_SESSION_TYPE=wayland \
+    nohup /usr/local/bin/selkies \
+      --addr 127.0.0.1 \
+      --port "${SELKIES_PORT}" \
+      --mode websockets \
+      --enable-basic-auth false \
+      --wayland \
+      --wayland-host-display "${wl_sock}" \
+      --encoder "${SELKIES_ENCODER}" \
+      --use-cpu true \
+      --framerate "${SELKIES_FPS}" \
+      --video-on-start true \
+      --enable-resize true \
+      --enable-cursors true \
+      --enable-clipboard false \
+      --audio-enabled false \
+      --microphone-enabled false \
+      --gamepad-enabled false \
+      --webcam-enabled false \
+      >"${STATE_DIR}/selkies.log" 2>&1 </dev/null &
+  echo $! > "${SELKIES_PID_FILE}"
+
+  wait_selkies_ready
+}
+
+stop_selkies() {
+  if ! pid_alive "${SELKIES_PID_FILE}"; then
+    rm -f "${SELKIES_PID_FILE}"
+    return 0
+  fi
+  local pid i
+  pid=$(cat "${SELKIES_PID_FILE}")
+  kill -TERM "${pid}" 2>/dev/null || true
+  for ((i = 0; i < 30; i++)); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      rm -f "${SELKIES_PID_FILE}"
+      return 0
+    fi
+    sleep 0.1
+  done
+  kill -KILL "${pid}" 2>/dev/null || true
+  rm -f "${SELKIES_PID_FILE}"
+}
+
+status_all() {
+  local labwc_state="stopped" selkies_state="stopped"
+  if pid_alive "${LABWC_PID_FILE}"; then
+    labwc_state="running ($(cat "${LABWC_PID_FILE}"))"
+  fi
+  if pid_alive "${SELKIES_PID_FILE}"; then
+    selkies_state="running ($(cat "${SELKIES_PID_FILE}"))"
+  fi
+  echo "labwc: ${labwc_state}"
+  echo "selkies: ${selkies_state}"
+}
+
+action="${1:-}"
+transport="${2:-selkies_webcodecs}"
+
+case "${action}" in
+  start)
+    if [[ "${transport}" != "selkies_webcodecs" ]]; then
+      echo "unsupported display transport: ${transport}" >&2
+      exit 2
+    fi
+    start_selkies
+    ;;
+  stop)
+    stop_selkies
+    ;;
+  status)
+    status_all
+    ;;
+  *)
+    echo "usage: $0 <start|stop|status> [selkies_webcodecs]" >&2
+    exit 2
+    ;;
+esac
