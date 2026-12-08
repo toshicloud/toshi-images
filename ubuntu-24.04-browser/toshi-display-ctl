@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# toshi-display-ctl <start|stop|status> [transport]
+# Starts, stops and reports one headless Chromium whose DevTools protocol
+# endpoint serves the cdp_screencast transport. It only ever signals the
+# Chromium it started itself: the PID in its PID file, and only while that
+# process still has the start time recorded beside it when it was spawned.
+set -euo pipefail
+
+STATE_DIR="${TOSHI_DISPLAY_STATE_DIR:-/tmp/toshi-display-$(id -u)}"
+PID_FILE="${STATE_DIR}/chromium.pid"
+LOG_FILE="${STATE_DIR}/chromium.log"
+PROFILE_DIR="${STATE_DIR}/profile"
+META_FILE="${STATE_DIR}/chromium.meta"
+LOCK_FILE="${STATE_DIR}/display.lock"
+CDP_HOST="${TOSHI_CDP_HOST:-127.0.0.1}"
+CDP_PORT="${TOSHI_CDP_PORT:-9222}"
+WINDOW_SIZE="${TOSHI_DISPLAY_WINDOW_SIZE:-1280,720}"
+READY_TIMEOUT="${TOSHI_DISPLAY_READY_TIMEOUT:-15}"
+TRANSPORT_DEFAULT=cdp_screencast
+
+usage() {
+  echo "usage: ${0##*/} <start|stop|status> [${TRANSPORT_DEFAULT}]" >&2
+}
+
+# pid_alive <pid>: a positive PID whose process exists and is not a zombie.
+pid_alive() {
+  local pid=$1 state=""
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "${pid}" 2>/dev/null || return 1
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    state=$(sed -E 's/^.*\) ([A-Za-z]).*$/\1/' "/proc/${pid}/stat" 2>/dev/null || true)
+    [[ "${state}" != "Z" ]] || return 1
+  fi
+  return 0
+}
+
+# proc_starttime <pid>: field 22 of /proc/<pid>/stat, the clock ticks after
+# boot at which the process was forked. The text after the last ") " starts
+# at field 3, so a comm holding spaces or parentheses cannot shift it.
+proc_starttime() {
+  local pid=$1 stat_line rest
+  local -a fields
+  { read -r stat_line < "/proc/${pid}/stat"; } 2>/dev/null || return 1
+  rest="${stat_line##*) }"
+  read -r -a fields <<< "${rest}"
+  ((${#fields[@]} >= 20)) || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
+# managed_pid_alive <pid>: pid_alive, and the process is the Chromium this
+# script spawned. With META_FILE, its start time must match the one recorded
+# at spawn: that holds from fork on, whatever port the caller passes, and a
+# reused PID never matches. Without it, its arguments must hold this profile
+# directory.
+managed_pid_alive() {
+  local pid=$1 recorded current cmdline
+  pid_alive "${pid}" || return 1
+  if [[ -s "${META_FILE}" ]]; then
+    recorded=$(tr -d '[:space:]' < "${META_FILE}" 2>/dev/null || true)
+    current=$(proc_starttime "${pid}") || return 1
+    [[ -n "${recorded}" && "${current}" == "${recorded}" ]]
+    return
+  fi
+  cmdline=$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null) || return 1
+  grep -Fxq -e "--user-data-dir=${PROFILE_DIR}" <<< "${cmdline}"
+}
+
+clear_state() {
+  rm -f "${PID_FILE}" "${META_FILE}"
+}
+
+# managed_pid: the PID in PID_FILE, or nothing.
+managed_pid() {
+  if [[ -f "${PID_FILE}" ]]; then
+    tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true
+  fi
+}
+
+# lock_state: creates STATE_DIR (0700) and holds an exclusive lock on fd 9
+# until the script exits, so start and stop never interleave.
+lock_state() {
+  mkdir -p "${STATE_DIR}"
+  chmod 0700 "${STATE_DIR}"
+  exec 9>"${LOCK_FILE}"
+  flock 9
+}
+
+resolve_chromium() {
+  if [[ -n "${TOSHI_CHROMIUM_BIN:-}" ]]; then
+    if [[ ! -x "${TOSHI_CHROMIUM_BIN}" ]]; then
+      echo "TOSHI_CHROMIUM_BIN is not an executable file: ${TOSHI_CHROMIUM_BIN}" >&2
+      return 1
+    fi
+    printf '%s\n' "${TOSHI_CHROMIUM_BIN}"
+    return 0
+  fi
+  if [[ -x /usr/local/bin/chromium ]]; then
+    echo /usr/local/bin/chromium
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/playwright-browsers/chromium-*/chrome-linux64/chrome; do
+    if [[ -f "${candidate}" && -x "${candidate}" ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  candidate=$(command -v chromium || command -v google-chrome || true)
+  if [[ -n "${candidate}" ]]; then
+    printf '%s\n' "${candidate}"
+    return 0
+  fi
+  echo "no Chromium binary found: set TOSHI_CHROMIUM_BIN or install /usr/local/bin/chromium" >&2
+  return 1
+}
+
+# cdp_ready <pid>: /json/version answers exactly 200 and the process is still
+# the managed Chromium.
+cdp_ready() {
+  local pid=$1 http_code
+  http_code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://${CDP_HOST}:${CDP_PORT}/json/version" 2>/dev/null || true)"
+  [[ "${http_code}" == "200" ]] && managed_pid_alive "${pid}"
+}
+
+# wait_ready <pid>: polls the CDP endpoint every 0.2 s for READY_TIMEOUT
+# seconds, and gives up as soon as the process is gone.
+wait_ready() {
+  local pid=$1 i tries=$((READY_TIMEOUT * 5))
+  for ((i = 0; i < tries; i++)); do
+    if ! managed_pid_alive "${pid}"; then
+      echo "chromium (${pid}) exited before http://${CDP_HOST}:${CDP_PORT}/json/version answered 200" >&2
+      return 1
+    fi
+    if cdp_ready "${pid}"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "timed out after ${READY_TIMEOUT}s waiting for HTTP 200 from http://${CDP_HOST}:${CDP_PORT}/json/version" >&2
+  return 1
+}
+
+# terminate <pid>: SIGTERM, up to 5 s for it to exit, then SIGKILL. Each
+# signal goes only to a PID managed_pid_alive still accepts, so a reused PID
+# is never signalled.
+terminate() {
+  local pid=$1 i
+  managed_pid_alive "${pid}" || return 0
+  kill -TERM "${pid}" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do
+    managed_pid_alive "${pid}" || return 0
+    sleep 0.1
+  done
+  if managed_pid_alive "${pid}"; then
+    kill -KILL "${pid}" 2>/dev/null || true
+  fi
+}
+
+# Callers hold the lock.
+stop_chromium() {
+  local pid
+  pid=$(managed_pid)
+  if [[ -n "${pid}" ]]; then
+    terminate "${pid}"
+  fi
+  clear_state
+}
+
+# Callers hold the lock.
+start_chromium() {
+  if [[ ! "${READY_TIMEOUT}" =~ ^[0-9]+$ ]] || ((READY_TIMEOUT < 1)); then
+    echo "TOSHI_DISPLAY_READY_TIMEOUT must be a positive whole number of seconds (got: ${READY_TIMEOUT})" >&2
+    return 1
+  fi
+  if [[ ! "${CDP_PORT}" =~ ^[0-9]+$ ]]; then
+    echo "TOSHI_CDP_PORT must be a port number (got: ${CDP_PORT})" >&2
+    return 1
+  fi
+
+  local pid
+  pid=$(managed_pid)
+  if [[ -n "${pid}" ]]; then
+    if managed_pid_alive "${pid}"; then
+      if wait_ready "${pid}"; then
+        return 0
+      fi
+      echo "chromium (${pid}) is running but its CDP endpoint is not ready; see ${LOG_FILE}" >&2
+      return 1
+    fi
+  fi
+  clear_state
+
+  # Another listener on the port would answer the readiness check in place
+  # of the Chromium spawned below.
+  if (exec 3<>"/dev/tcp/${CDP_HOST}/${CDP_PORT}") 2>/dev/null; then
+    echo "toshi-display-ctl: ${CDP_HOST}:${CDP_PORT} is already in use" >&2
+    return 1
+  fi
+
+  local chromium_bin
+  chromium_bin=$(resolve_chromium) || return 1
+
+  # 9>&- keeps the lock fd out of Chromium, so the lock ends with this script.
+  nohup "${chromium_bin}" \
+    --headless=new \
+    --no-sandbox \
+    --disable-gpu \
+    --disable-dev-shm-usage \
+    --remote-debugging-address="${CDP_HOST}" \
+    --remote-debugging-port="${CDP_PORT}" \
+    --window-size="${WINDOW_SIZE}" \
+    --user-data-dir="${PROFILE_DIR}" \
+    about:blank </dev/null >"${LOG_FILE}" 2>&1 9>&- &
+  pid=$!
+  # The start time is fixed at fork, so it is readable before exec.
+  proc_starttime "${pid}" > "${META_FILE}" || : > "${META_FILE}"
+  echo "${pid}" > "${PID_FILE}"
+
+  if ! wait_ready "${pid}"; then
+    terminate "${pid}"
+    if [[ "$(managed_pid)" == "${pid}" ]]; then
+      clear_state
+    fi
+    echo "chromium failed to start; last lines of ${LOG_FILE}:" >&2
+    tail -n 30 "${LOG_FILE}" >&2 || true
+    return 1
+  fi
+}
+
+status_chromium() {
+  local pid
+  pid=$(managed_pid)
+  if [[ -n "${pid}" ]] && managed_pid_alive "${pid}"; then
+    echo "chromium: running (${pid})"
+  else
+    echo "chromium: stopped"
+  fi
+}
+
+if (($# < 1 || $# > 2)); then
+  usage
+  exit 2
+fi
+
+command=$1
+transport=${2:-${TRANSPORT_DEFAULT}}
+
+case "${command}" in
+  start|stop|status) ;;
+  *)
+    echo "unknown command: ${command}" >&2
+    usage
+    exit 2
+    ;;
+esac
+
+if [[ "${transport}" != "${TRANSPORT_DEFAULT}" ]]; then
+  echo "unsupported transport: ${transport} (this image supports only ${TRANSPORT_DEFAULT})" >&2
+  exit 2
+fi
+
+case "${command}" in
+  start)
+    lock_state
+    start_chromium
+    ;;
+  stop)
+    lock_state
+    stop_chromium
+    ;;
+  status) status_chromium ;;
+esac
