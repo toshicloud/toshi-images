@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v swaybg >/dev/null 2>&1; then
+  swaybg -c '#18181b' >/dev/null 2>&1 &
+fi
+
+if command -v foot >/dev/null 2>&1; then
+  # shellcheck disable=SC2016
+  foot \
+    --title "Toshi Live Desktop (labwc + Selkies)" \
+    --window-size-chars=100x28 \
+    bash -lc 'printf "\033[1;36mToshi Live Desktop\033[0m — labwc headless (pixman) + Selkies 2.3 (OpenH264 / JPEG stripes)\n"; uname -srm; echo "Wayland: ${WAYLAND_DISPLAY:-unset}"; echo "Ready for interactive commands. Try: ls -la, htop, or launch GUI apps."; echo ""; exec bash -l' \
+    >/dev/null 2>&1 &
+fi
