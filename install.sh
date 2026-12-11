@@ -6,7 +6,7 @@ QEMU_IMG="${QEMU_IMG:-qemu-img}"
 
 usage() {
   cat >&2 <<'EOF'
-usage: install.sh <image.qcow2> --image-dir <dir> [--name <name>] [--owner <user>:<group>] [--mode <mode>] [--replace]
+usage: install.sh <image.qcow2> --image-dir <dir> [--name <name>] [--owner <user>:<group>] [--mode <mode>] [--replace] [--keep-compressed]
 
 Copies a built image into the agent's image_dir as <name>.qcow2 and records
 "<sha256>  <name>.qcow2" in <dir>/SHA256SUMS. The agent finds it as the
@@ -17,6 +17,8 @@ image <name>, the value for [images] in agent.toml.
   --owner      owner of the installed file, default the owner of <dir>
   --mode       mode of the installed file, default 0640
   --replace    replace an image of the same name that is already installed
+  --keep-compressed  install the image as-is, keeping its compression;
+               by default an uncompressed copy is installed instead
 
 Without --replace an image that is already installed is left alone:
 install a new build under a new --name. With it, the new file is renamed
@@ -39,6 +41,7 @@ name=""
 owner=""
 mode="0640"
 replace=0
+keep_compressed=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --image-dir) [[ $# -ge 2 ]] || usage; image_dir=$2; shift 2 ;;
@@ -46,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     --owner) [[ $# -ge 2 ]] || usage; owner=$2; shift 2 ;;
     --mode) [[ $# -ge 2 ]] || usage; mode=$2; shift 2 ;;
     --replace) replace=1; shift ;;
+    --keep-compressed) keep_compressed=1; shift ;;
     -h|--help) usage ;;
     -*) echo "install.sh: unknown option: $1" >&2; usage ;;
     *) [[ -z "${src}" ]] || usage; src=$1; shift ;;
@@ -75,7 +79,13 @@ dest="${image_dir}/${name}.qcow2"
 
 part="${image_dir}/.${name}.qcow2.part"
 trap 'rm -f "${part}" "${image_dir}/.SHA256SUMS.part"' EXIT
-install -m "${mode}" -o "${owner%%:*}" -g "${owner#*:}" "${src}" "${part}"
+if [[ "${keep_compressed}" == 1 ]]; then
+  install -m "${mode}" -o "${owner%%:*}" -g "${owner#*:}" "${src}" "${part}"
+else
+  "${QEMU_IMG}" convert -f qcow2 -O qcow2 -o cluster_size=64k,preallocation=metadata "${src}" "${part}"
+  chmod "${mode}" "${part}"
+  chown "${owner}" "${part}"
+fi
 sha256=$(sha256sum "${part}" | awk '{ print $1 }')
 if [[ "${replace}" == 1 ]]; then
   # rename(2) over the old file: whoever has it open keeps it.
