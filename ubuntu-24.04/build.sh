@@ -432,7 +432,7 @@ echo "step 8: compress the image"
 part_image="${OUTPUT_IMAGE}.part"
 (
   cd "${WORK_DIR}"
-  "${QEMU_IMG}" convert -O qcow2 -c overlay.qcow2 "${part_image}"
+  "${QEMU_IMG}" convert -O qcow2 -c -o compression_type=zstd overlay.qcow2 "${part_image}"
 )
 mv "${part_image}" "${OUTPUT_IMAGE}"
 

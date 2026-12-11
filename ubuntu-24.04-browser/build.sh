@@ -195,7 +195,7 @@ if ! grep -qa 'TOSHI-IMAGE-BUILD: DONE' "${SERIAL_LOG}"; then
   exit 1
 fi
 
-"${QEMU_IMG}" convert -O qcow2 -c "${WORK_DIR}/disk.qcow2" "${OUTPUT_IMAGE}.tmp"
+"${QEMU_IMG}" convert -O qcow2 -c -o compression_type=zstd "${WORK_DIR}/disk.qcow2" "${OUTPUT_IMAGE}.tmp"
 mv -f "${OUTPUT_IMAGE}.tmp" "${OUTPUT_IMAGE}"
 sha256sum "${OUTPUT_IMAGE}" | tee "${OUTPUT_IMAGE}.sha256"
 echo "built: ${OUTPUT_IMAGE}"
